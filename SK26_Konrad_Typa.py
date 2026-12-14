@@ -49,7 +49,7 @@ class MoveSquare(Node):
         # wartości regulatorów proporcjonalnych
         self.kp_lin = 1.0
         self.kp_ang = 1.8
-        self.kp_heading = 1.5                           # trzymanie kursu podczas jazdy prosto
+        self.kp_heading = 1.5               # trzymanie kursu podczas jazdy prosto
 
         # aktualny stan z /odom
         self.has_odom = False
