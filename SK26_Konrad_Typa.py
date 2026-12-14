@@ -4,12 +4,15 @@ import rclpy
 from rclpy.node import Node
 from geometry_msgs.msg import TwistStamped
 from nav_msgs.msg import Odometry
+from sensor_msgs.msg import LaserScan
+from std_msgs.msg import String
 
-
+# normalizacja do [-pi, pi]
 def normalize_angle(angle: float) -> float:
     return math.atan2(math.sin(angle), math.cos(angle))
 
 
+# wyliczenie obrotu kąta z wektora kwaternionu
 def yaw_from_quaternion(q) -> float:
     siny_cosp = 2.0 * (q.w * q.z + q.x * q.y)
     cosy_cosp = 1.0 - 2.0 * (q.y * q.y + q.z * q.z)
@@ -22,23 +25,33 @@ class MoveSquare(Node):
 
         self.pub = self.create_publisher(TwistStamped, '/cmd_vel', 10)
         self.odom_sub = self.create_subscription(Odometry, '/odom', self.odom_callback, 10)
-
-        # Parametry manewru
+        self.scan_sub = self.create_subscription(LaserScan, '/scan', self.scan_callback, 10)
+        self.obstacle_pub = self.create_publisher(String, '/obstacle_detected', 10)
+        
+        # parametry manewrów
         self.max_v_lin = 0.22
-        self.min_v_lin = 0.04
-        self.max_v_ang = 0.5
-        self.min_v_ang = 0.07
+        self.min_v_lin = 0.05
+        self.max_v_ang = 0.7
+        self.min_v_ang = 0.05
 
-        self.r = 1.0
-        self.angle = math.pi / 2.0
-        self.settle_dur = 0.2
+        self.r = 1.0                        # dł boku kwadratu
+        self.angle = math.pi / 2.0          # kąt obrotu
+        self.settle_dur = 0.2               # czas na stop między stanami jazdy/ obrotu
+        self.obstacle_r = 0.5               # granica dla przeszkód
+        self.fov = math.radians(60.0)
 
-        # Nastawy regulatorów
+        self.obstacle_active = False
+        self.closest_obstacle_dist: float | None = None
+        self.closest_obstacle_ang: float | None = None
+        self.obstacle_alert_period = 1.0
+        self.last_obstacle_alert_time = None
+
+        # wartości regulatorów proporcjonalnych
         self.kp_lin = 1.0
         self.kp_ang = 1.8
-        self.kp_heading = 1.5  # trzymanie kursu podczas jazdy prosto
+        self.kp_heading = 1.5                           # trzymanie kursu podczas jazdy prosto
 
-        # Aktualny stan z /odom
+        # aktualny stan z /odom
         self.has_odom = False
         self.x = 0.0
         self.y = 0.0
@@ -56,6 +69,7 @@ class MoveSquare(Node):
         self.timer = self.create_timer(0.02, self.control_loop)
         self.get_logger().info('Waiting for /odom...')
 
+    # odczytanie z /odom
     def odom_callback(self, msg: Odometry):
         self.x = msg.pose.pose.position.x
         self.y = msg.pose.pose.position.y
@@ -66,8 +80,34 @@ class MoveSquare(Node):
             self.start_y = self.y
             self.start_yaw = self.yaw
             self.has_odom = True
-            self.get_logger().info('Odom ready. Starting square.')
+            self.get_logger().info('Odom ready. Starting the square.')
 
+    def scan_callback(self, msg: LaserScan):
+        if not msg.ranges or msg.angle_increment == 0.0:
+            self.obstacle_active = False
+            self.closest_obstacle_dist = None
+            self.closest_obstacle_ang = None
+            return
+    
+        valid_ranges = []
+
+        for i, dist in enumerate(msg.ranges):
+            if math.isfinite(dist) and msg.range_min <= dist <= msg.range_max:
+                angle = math.remainder(msg.angle_min + i * msg.angle_increment, math.tau)   # znormalizowany do [-pi, pi]
+                if abs(angle) <= 0.5 * self.fov:
+                    valid_ranges.append((angle, dist))
+
+        if valid_ranges:
+            closest = min(valid_ranges, key=lambda item: item[1])
+            self.closest_obstacle_dist = float(closest[1])
+            self.closest_obstacle_ang = float(closest[0])
+            self.obstacle_active = (self.closest_obstacle_dist <= self.obstacle_r)
+        else:
+            self.obstacle_active = False
+            self.closest_obstacle_dist = None
+            self.closest_obstacle_ang = None
+
+    # publish prędkości
     def publish_vel(self, linear_x: float = 0.0, angular_z: float = 0.0):
         msg = TwistStamped()
         msg.header.stamp = self.get_clock().now().to_msg()
@@ -75,6 +115,14 @@ class MoveSquare(Node):
         msg.twist.angular.z = float(angular_z)
         self.pub.publish(msg)
 
+    # publish przeszkody
+    def publish_obstacle(self, dist: float, angle_rad: float):
+        angle_deg = math.degrees(angle_rad)
+        msg = String()
+        msg.data = f'Obstacle detected in {dist:.2f} meters at {angle_deg:.1f} deg'
+        self.obstacle_pub.publish(msg)
+
+    # wejście w stan pośredni
     def _enter_settle(self, next_state: str, now):
         self.stop_robot()
         self.state = 'SETTLE'
@@ -89,6 +137,28 @@ class MoveSquare(Node):
             self.stop_robot()
             self.timer.cancel()
             self.get_logger().info('Square completed.')
+            return
+
+        if self.obstacle_active:
+            self.stop_robot()
+
+            if self.closest_obstacle_ang is not None and self.closest_obstacle_dist is not None:
+                now = self.get_clock().now()
+                should_alert = (
+                    self.last_obstacle_alert_time is None
+                    or (now - self.last_obstacle_alert_time).nanoseconds / 1e9 >= self.obstacle_alert_period
+                )
+                if should_alert:
+                    self.publish_obstacle(self.closest_obstacle_dist, self.closest_obstacle_ang)
+                    self.get_logger().warning(
+                        f'Obstacle detected at {self.closest_obstacle_dist:.2f} m '
+                        f'({math.degrees(self.closest_obstacle_ang):.1f} deg)'
+                    )
+                    self.last_obstacle_alert_time = now
+
+            if self.state == 'SETTLE':
+                self.settle_start = self.get_clock().now()
+
             return
 
         now = self.get_clock().now()
@@ -111,9 +181,9 @@ class MoveSquare(Node):
                 self._enter_settle('TURN', now)
                 return
 
-            cmd_v = max(self.min_v_lin, min(self.max_v_lin, self.kp_lin * dist_error))
+            cmd_v = max(self.min_v_lin, min(self.max_v_lin, self.kp_lin * dist_error))          # target liniowej biorąc pod uwagę dystans do końca boku
             heading_err = normalize_angle(self.start_yaw - self.yaw)
-            cmd_w = max(-self.max_v_ang, min(self.max_v_ang, self.kp_heading * heading_err))
+            cmd_w = max(-self.max_v_ang, min(self.max_v_ang, self.kp_heading * heading_err))    # korekta kątowej biorąc pod uwagę odchylenie od kursu
             self.publish_vel(linear_x=cmd_v, angular_z=cmd_w)
 
         elif self.state == 'TURN':
@@ -126,7 +196,7 @@ class MoveSquare(Node):
                 self._enter_settle(next_s, now)
                 return
 
-            cmd_w = max(self.min_v_ang, min(self.max_v_ang, self.kp_ang * ang_error))
+            cmd_w = max(self.min_v_ang, min(self.max_v_ang, self.kp_ang * ang_error))           # target kątowej biorąc pod uwagę pozostały kąt
             self.publish_vel(angular_z=cmd_w)
 
         elif self.state == 'DONE':
