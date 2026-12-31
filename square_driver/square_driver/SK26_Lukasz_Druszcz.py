@@ -14,6 +14,7 @@ class SquareDriverNode(Node):
         self.cmd_vel_pub = self.create_publisher(TwistStamped, '/cmd_vel', 10)
         self.obstacle_pub = self.create_publisher(String, '/obstacle_detected', 10)
         self.scan_sub = self.create_subscription(LaserScan,'/scan',self.scan_callback,qos_profile_sensor_data)
+        self.odom_sub = self.create_subscription(Odometry,'/odom',self.odom_callback,10)
 
         self.linear_speed = 0.2
         self.angular_speed = 0.4
@@ -31,12 +32,6 @@ class SquareDriverNode(Node):
         self.timer = self.create_timer(0.05, self.control_loop)
         self.get_logger().info('Węzeł SquareDriver uruchomiony.')
 
-        self.odom_sub = self.create_subscription(
-            Odometry,
-            '/odom',
-            self.odom_callback,
-            10
-        )
         self.current_yaw = 0.0
         self.turn_start_yaw = None
 
@@ -87,9 +82,7 @@ class SquareDriverNode(Node):
             self.previous_state = 'FORWARD'
             self.state = 'AVOID_TURN'
             self.avoid_start_yaw = self.current_yaw
-            self.avoid_turn_dir = (
-                1.0 if self.left_clearance >= self.right_clearance else -1.0
-            )
+            self.avoid_turn_dir = (1.0 if self.left_clearance >= self.right_clearance else -1.0)
             side_name = 'LEWO' if self.avoid_turn_dir > 0 else 'PRAWO'
             self.get_logger().info(f'Omijam przeszkodę w {side_name}.')
 
